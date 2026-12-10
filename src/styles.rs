@@ -1,4 +1,5 @@
-use iced::widget::{button, container, progress_bar, text_input};
+use iced::widget::overlay::menu;
+use iced::widget::{button, container, pick_list, progress_bar, text_input};
 use iced::{Background, Border, Color, Shadow, Theme};
 
 #[derive(Debug, Clone, Copy)]
@@ -422,5 +423,54 @@ pub fn clean_input_style(theme: &Theme, status: text_input::Status) -> text_inpu
         placeholder: c.on_surface_variant,
         value: c.on_surface,
         selection: c.primary_container,
+    }
+}
+
+pub fn clean_pick_list_style(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let c = colors(theme);
+    let bg = match status {
+        pick_list::Status::Hovered | pick_list::Status::Opened { .. } => match theme {
+            Theme::Light => c.surface_low,
+            _ => c.surface_high,
+        },
+        _ => match theme {
+            Theme::Light => c.surface_lowest,
+            _ => c.surface_container,
+        },
+    };
+    let border_color = match status {
+        pick_list::Status::Opened { .. } => c.primary,
+        _ => c.outline_variant,
+    };
+    pick_list::Style {
+        text_color: c.on_surface,
+        placeholder_color: c.on_surface_variant,
+        handle_color: c.on_surface_variant,
+        background: Background::Color(bg),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+    }
+}
+
+pub fn clean_menu_style(theme: &Theme) -> menu::Style {
+    let c = colors(theme);
+    let bg = match theme {
+        Theme::Light => c.surface_lowest,
+        _ => c.surface_container,
+    };
+    menu::Style {
+        background: Background::Color(bg),
+        border: Border {
+            color: c.outline_variant,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        text_color: c.on_surface,
+        selected_text_color: c.on_primary_container,
+        selected_background: Background::Color(c.primary_container),
+        shadow: Shadow::default(),
     }
 }

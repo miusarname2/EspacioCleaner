@@ -117,6 +117,7 @@ pub fn build_scan_result(raw: RawScanData, control: &ScanControl) -> ScanResult 
     }
 
     let apps = discover_apps(&raw);
+    let caches = crate::caches::detect_known_caches(&raw);
     let user_shortcuts = build_user_shortcuts(&raw);
 
     let mut categories: Vec<_> = raw.categories.into_iter().collect();
@@ -131,11 +132,13 @@ pub fn build_scan_result(raw: RawScanData, control: &ScanControl) -> ScanResult 
     ScanResult {
         root: raw.root,
         total_bytes: raw.total_bytes,
+        total_disk_bytes: raw.total_disk_bytes,
         total_files: raw.total_files,
         total_dirs: raw.total_dirs,
         skipped_dirs: raw.skipped_dirs,
         duration_secs: raw.duration_secs,
         apps,
+        caches,
         folder_stats: raw.folder_stats,
         user_shortcuts,
         categories,
@@ -507,6 +510,7 @@ fn discover_apps_windows(raw: &RawScanData) -> Vec<AppEntry> {
                             label: classify_windows_folder_role(&orig),
                             path: orig,
                             bytes: st.bytes,
+                            disk_bytes: st.disk_bytes,
                             file_count: st.file_count,
                         });
                     }
@@ -546,6 +550,7 @@ fn discover_apps_windows(raw: &RawScanData) -> Vec<AppEntry> {
                         label: classify_windows_folder_role(cand_path),
                         path: cand_path.clone(),
                         bytes: st.bytes,
+                        disk_bytes: st.disk_bytes,
                         file_count: st.file_count,
                     });
                 }
@@ -558,6 +563,7 @@ fn discover_apps_windows(raw: &RawScanData) -> Vec<AppEntry> {
 
         matched_folders.sort_by(|a, b| b.bytes.cmp(&a.bytes));
         let total_bytes: u64 = matched_folders.iter().map(|f| f.bytes).sum();
+        let total_disk_bytes: u64 = matched_folders.iter().map(|f| f.disk_bytes).sum();
         if total_bytes < 1024 * 1024 && reg.estimated_bytes < 5 * 1024 * 1024 {
             continue;
         }
@@ -570,6 +576,7 @@ fn discover_apps_windows(raw: &RawScanData) -> Vec<AppEntry> {
             publisher: reg.publisher,
             version: reg.version,
             total_bytes,
+            total_disk_bytes,
             folders: matched_folders,
             icon,
             from_registry: true,
@@ -631,10 +638,12 @@ fn discover_apps_windows(raw: &RawScanData) -> Vec<AppEntry> {
             publisher: "Detectado en disco".to_string(),
             version: String::new(),
             total_bytes: st.bytes,
+            total_disk_bytes: st.disk_bytes,
             folders: vec![AppFolder {
                 label,
                 path: dir_path,
                 bytes: st.bytes,
+                disk_bytes: st.disk_bytes,
                 file_count: st.file_count,
             }],
             icon,
@@ -783,6 +792,7 @@ fn discover_apps_macos(raw: &RawScanData) -> Vec<AppEntry> {
             label: classify_macos_folder_role(&bundle_path),
             path: bundle_path.clone(),
             bytes: st.bytes,
+            disk_bytes: st.disk_bytes,
             file_count: st.file_count,
         }];
 
@@ -808,6 +818,7 @@ fn discover_apps_macos(raw: &RawScanData) -> Vec<AppEntry> {
                     label: classify_macos_folder_role(cand_path),
                     path: cand_path.clone(),
                     bytes: cst.bytes,
+                    disk_bytes: cst.disk_bytes,
                     file_count: cst.file_count,
                 });
             }
@@ -815,6 +826,7 @@ fn discover_apps_macos(raw: &RawScanData) -> Vec<AppEntry> {
 
         folders.sort_by(|a, b| b.bytes.cmp(&a.bytes));
         let total_bytes: u64 = folders.iter().map(|f| f.bytes).sum();
+        let total_disk_bytes: u64 = folders.iter().map(|f| f.disk_bytes).sum();
 
         let icon = info.icon_file.as_deref().and_then(|name| {
             let res_dir = bundle_path.join("Contents").join("Resources");
@@ -843,6 +855,7 @@ fn discover_apps_macos(raw: &RawScanData) -> Vec<AppEntry> {
             publisher,
             version: info.version,
             total_bytes,
+            total_disk_bytes,
             folders,
             icon,
             from_registry: true,
@@ -888,10 +901,12 @@ fn discover_apps_macos(raw: &RawScanData) -> Vec<AppEntry> {
             publisher: "Detectado en disco".to_string(),
             version: String::new(),
             total_bytes: st.bytes,
+            total_disk_bytes: st.disk_bytes,
             folders: vec![AppFolder {
                 label: classify_macos_folder_role(&p),
                 path: p,
                 bytes: st.bytes,
+                disk_bytes: st.disk_bytes,
                 file_count: st.file_count,
             }],
             icon: None,
@@ -1073,6 +1088,7 @@ fn discover_apps_linux(raw: &RawScanData) -> Vec<AppEntry> {
                     label: classify_linux_folder_role(cand_path),
                     path: cand_path.clone(),
                     bytes: st.bytes,
+                    disk_bytes: st.disk_bytes,
                     file_count: st.file_count,
                 });
             }
@@ -1083,6 +1099,7 @@ fn discover_apps_linux(raw: &RawScanData) -> Vec<AppEntry> {
         }
         matched.sort_by(|a, b| b.bytes.cmp(&a.bytes));
         let total_bytes: u64 = matched.iter().map(|f| f.bytes).sum();
+        let total_disk_bytes: u64 = matched.iter().map(|f| f.disk_bytes).sum();
         if total_bytes < 1024 * 1024 {
             continue;
         }
@@ -1094,6 +1111,7 @@ fn discover_apps_linux(raw: &RawScanData) -> Vec<AppEntry> {
             publisher: "Aplicación Linux".to_string(),
             version: String::new(),
             total_bytes,
+            total_disk_bytes,
             folders: matched,
             icon,
             from_registry: true,
@@ -1141,10 +1159,12 @@ fn discover_apps_linux(raw: &RawScanData) -> Vec<AppEntry> {
             publisher: "Detectado en disco".to_string(),
             version: String::new(),
             total_bytes: st.bytes,
+            total_disk_bytes: st.disk_bytes,
             folders: vec![AppFolder {
                 label: classify_linux_folder_role(&p),
                 path: p,
                 bytes: st.bytes,
+                disk_bytes: st.disk_bytes,
                 file_count: st.file_count,
             }],
             icon,
@@ -1186,7 +1206,7 @@ fn build_user_shortcuts(raw: &RawScanData) -> Vec<UserFolderShortcut> {
                     label: label.to_string(),
                     path,
                     bytes: st.bytes,
-                    file_count: st.file_count,
+                    disk_bytes: st.disk_bytes,
                 });
             }
         }
@@ -1221,7 +1241,7 @@ fn build_user_shortcuts(raw: &RawScanData) -> Vec<UserFolderShortcut> {
                     label: label.to_string(),
                     path,
                     bytes: st.bytes,
-                    file_count: st.file_count,
+                    disk_bytes: st.disk_bytes,
                 });
             }
         }
@@ -1242,7 +1262,7 @@ fn build_user_shortcuts(raw: &RawScanData) -> Vec<UserFolderShortcut> {
                             label: name,
                             path: p,
                             bytes: st.bytes,
-                            file_count: st.file_count,
+                            disk_bytes: st.disk_bytes,
                         });
                     }
                 }

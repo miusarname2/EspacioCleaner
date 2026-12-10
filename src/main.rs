@@ -1,21 +1,28 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod apps;
+mod caches;
 mod duplicates;
 mod explorer;
+mod export;
+mod i18n;
 mod icons;
 mod icons_svg;
 mod model;
 mod scanner;
 mod styles;
 
+use i18n::{Language, Strings};
 use icons_svg::{IconKind, brand_logo, icon as svg_icon};
 use iced::font::{self, Font};
 use iced::widget::{
-    button, column, container, image, progress_bar, row, rule, scrollable, space, text, text_input,
+    button, column, container, image, pick_list, progress_bar, row, rule, scrollable, space, text,
+    text_input,
 };
 use iced::{Alignment, Color, Element, Length, Size, Subscription, Task, Theme, window};
 use model::{
-    AppEntry, DriveInfo, FileCategory, FileEntryInfo, ProgressSnapshot, ScanControl, ScanResult,
-    format_bytes, format_count,
+    AppEntry, CacheCategory, DriveInfo, FileCategory, FileEntryInfo, ProgressSnapshot, ScanControl,
+    ScanResult, format_bytes, format_count,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -49,28 +56,14 @@ const PATH_PLACEHOLDER: &str = "Ej. /home/tu_usuario";
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 const PATH_PLACEHOLDER: &str = "Ej. /";
 
-#[cfg(windows)]
-const REVEAL_LABEL: &str = "Ver en Explorador";
-#[cfg(target_os = "macos")]
-const REVEAL_LABEL: &str = "Ver en Finder";
-#[cfg(not(any(windows, target_os = "macos")))]
-const REVEAL_LABEL: &str = "Ver en carpeta";
-
-#[cfg(windows)]
-const OPEN_DIR_LABEL: &str = "Abrir en Explorador";
-#[cfg(target_os = "macos")]
-const OPEN_DIR_LABEL: &str = "Abrir en Finder";
-#[cfg(not(any(windows, target_os = "macos")))]
-const OPEN_DIR_LABEL: &str = "Abrir carpeta";
-
 pub fn main() -> iced::Result {
     iced::application(State::boot, State::update, State::view)
         .title("EspacioCleaner — Analizador de Espacio en Disco")
         .theme(State::theme)
         .subscription(State::subscription)
         .window(window::Settings {
-            size: Size::new(1220.0, 820.0),
-            min_size: Some(Size::new(920.0, 640.0)),
+            size: Size::new(1240.0, 840.0),
+            min_size: Some(Size::new(960.0, 660.0)),
             position: window::Position::Centered,
             icon: icons_svg::window_icon_rgba(),
             ..Default::default()
@@ -82,6 +75,7 @@ pub fn main() -> iced::Result {
 enum MainTab {
     Programs,
     FoldersAndTypes,
+    Caches,
     DuplicatesAndHeavy,
 }
 
@@ -90,6 +84,14 @@ enum FolderSubTab {
     Browser,
     Categories,
     PdfList,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheFilter {
+    All,
+    Browser,
+    Packages,
+    Temp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,12 +115,14 @@ struct BrowseItem {
     path: PathBuf,
     is_dir: bool,
     size: u64,
+    disk_size: u64,
     file_count: u64,
     ext: String,
 }
 
 struct State {
     dark_mode: bool,
+    language: Language,
     drives: Vec<DriveInfo>,
     selected_root: PathBuf,
     root_input: String,
@@ -131,6 +135,7 @@ struct State {
     expanded_apps: HashSet<usize>,
     active_tab: MainTab,
     folder_subtab: FolderSubTab,
+    cache_filter: CacheFilter,
     dup_subtab: DupSubTab,
     heavy_filter: HeavyFilter,
     app_search: String,
@@ -139,11 +144,13 @@ struct State {
     current_browse_dir: Option<PathBuf>,
     browse_items: Vec<BrowseItem>,
     status_note: Option<String>,
+    export_notice: Option<(bool, String)>,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     ToggleTheme,
+    LanguageChanged(Language),
     SelectRoot(PathBuf),
     RootInputChanged(String),
     PickCustomFolder,
@@ -154,6 +161,7 @@ enum Message {
     ScanCompleted(Option<ScanResult>),
     SwitchTab(MainTab),
     SwitchFolderSubTab(FolderSubTab),
+    SetCacheFilter(CacheFilter),
     SwitchDupSubTab(DupSubTab),
     SetHeavyFilter(HeavyFilter),
     ToggleApp(usize),
@@ -164,6 +172,9 @@ enum Message {
     NavigateBrowseUp,
     OpenFolder(PathBuf),
     RevealFile(PathBuf),
+    ExportCsv,
+    ExportJson,
+    ExportFinished(Option<Result<PathBuf, String>>),
     ResetToSetup,
 }
 
@@ -179,6 +190,7 @@ impl State {
         (
             Self {
                 dark_mode: false,
+                language: Language::Es,
                 drives,
                 selected_root: default_root,
                 root_input,
@@ -191,6 +203,7 @@ impl State {
                 expanded_apps: HashSet::new(),
                 active_tab: MainTab::Programs,
                 folder_subtab: FolderSubTab::Browser,
+                cache_filter: CacheFilter::All,
                 dup_subtab: DupSubTab::ExactDuplicates,
                 heavy_filter: HeavyFilter::All,
                 app_search: String::new(),
@@ -199,6 +212,7 @@ impl State {
                 current_browse_dir: None,
                 browse_items: Vec::new(),
                 status_note: None,
+                export_notice: None,
             },
             Task::none(),
         )
@@ -221,9 +235,14 @@ impl State {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let str_tbl = self.language.s();
         match message {
             Message::ToggleTheme => {
                 self.dark_mode = !self.dark_mode;
+                Task::none()
+            }
+            Message::LanguageChanged(lang) => {
+                self.language = lang;
                 Task::none()
             }
             Message::SelectRoot(path) => {
@@ -270,6 +289,7 @@ impl State {
                 self.scanning = true;
                 self.scan_started_at = Some(Instant::now());
                 self.status_note = None;
+                self.export_notice = None;
                 self.progress = ProgressSnapshot {
                     phase: format!("Escaneando {}...", root.display()),
                     ..Default::default()
@@ -298,7 +318,7 @@ impl State {
                 self.scanning = false;
                 self.scan_started_at = None;
                 self.scan_control = None;
-                self.status_note = Some("Escaneo cancelado por el usuario.".to_string());
+                self.status_note = Some(str_tbl.scan_cancelled.to_string());
                 Task::none()
             }
             Message::TickProgress => {
@@ -328,8 +348,7 @@ impl State {
                     self.load_browse_dir(&root);
                     self.status_note = None;
                 } else {
-                    self.status_note =
-                        Some("El escaneo no produjo resultados o fue cancelado.".to_string());
+                    self.status_note = Some(str_tbl.scan_failed.to_string());
                 }
                 Task::none()
             }
@@ -339,6 +358,10 @@ impl State {
             }
             Message::SwitchFolderSubTab(sub) => {
                 self.folder_subtab = sub;
+                Task::none()
+            }
+            Message::SetCacheFilter(f) => {
+                self.cache_filter = f;
                 Task::none()
             }
             Message::SwitchDupSubTab(sub) => {
@@ -390,8 +413,67 @@ impl State {
                 explorer::reveal_file(&path);
                 Task::none()
             }
+            Message::ExportCsv => {
+                let Some(res) = self.result.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let path = rfd::FileDialog::new()
+                                .add_filter("CSV", &["csv"])
+                                .set_file_name("espaciocleaner_reporte.csv")
+                                .save_file()?;
+                            Some(
+                                export::write_csv_report(&res, &path)
+                                    .map(|_| path)
+                                    .map_err(|e| e.to_string()),
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    },
+                    Message::ExportFinished,
+                )
+            }
+            Message::ExportJson => {
+                let Some(res) = self.result.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let path = rfd::FileDialog::new()
+                                .add_filter("JSON", &["json"])
+                                .set_file_name("espaciocleaner_reporte.json")
+                                .save_file()?;
+                            Some(
+                                export::write_json_report(&res, &path)
+                                    .map(|_| path)
+                                    .map_err(|e| e.to_string()),
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    },
+                    Message::ExportFinished,
+                )
+            }
+            Message::ExportFinished(Some(Ok(path))) => {
+                self.export_notice =
+                    Some((true, format!("{} {}", str_tbl.exported_ok, path.display())));
+                Task::none()
+            }
+            Message::ExportFinished(Some(Err(err))) => {
+                self.export_notice = Some((false, format!("{} {}", str_tbl.export_err, err)));
+                Task::none()
+            }
+            Message::ExportFinished(None) => Task::none(),
             Message::ResetToSetup => {
                 self.result = None;
+                self.export_notice = None;
                 self.drives = scanner::list_drives();
                 Task::none()
             }
@@ -414,21 +496,23 @@ impl State {
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
                 if ft.is_dir() {
-                    let (size, file_count) = res
+                    let (size, disk_size, file_count) = res
                         .folder_stats
                         .get(&path)
-                        .map(|s| (s.bytes, s.file_count))
-                        .unwrap_or((0, 0));
+                        .map(|s| (s.bytes, s.disk_bytes, s.file_count))
+                        .unwrap_or((0, 0, 0));
                     items.push(BrowseItem {
                         name,
                         path,
                         is_dir: true,
                         size,
+                        disk_size,
                         file_count,
                         ext: String::new(),
                     });
                 } else if ft.is_file() {
                     let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    let disk_size = size;
                     let ext = path
                         .extension()
                         .and_then(|e| e.to_str())
@@ -439,6 +523,7 @@ impl State {
                         path,
                         is_dir: false,
                         size,
+                        disk_size,
                         file_count: 1,
                         ext,
                     });
@@ -472,16 +557,17 @@ impl State {
     fn view(&self) -> Element<'_, Message> {
         let theme = self.theme();
         let c = styles::colors(&theme);
+        let s = self.language.s();
 
-        let top_bar = self.view_header(c);
+        let top_bar = self.view_header(c, &s);
         let top_rule = rule::horizontal(1).style(styles::hairline_rule);
 
         let body: Element<'_, Message> = if self.scanning {
-            self.view_scanning(c)
+            self.view_scanning(c, &s)
         } else if let Some(res) = &self.result {
-            self.view_results(res, c)
+            self.view_results(res, c, &s)
         } else {
-            self.view_setup(c)
+            self.view_setup(c, &s)
         };
 
         container(column![top_bar, top_rule, body].spacing(0))
@@ -491,7 +577,7 @@ impl State {
             .into()
     }
 
-    fn view_header(&self, c: styles::PaletteColors) -> Element<'_, Message> {
+    fn view_header<'a>(&'a self, c: styles::PaletteColors, s: &Strings) -> Element<'a, Message> {
         let brand = row![
             brand_logo(self.dark_mode, 32.0),
             row![
@@ -499,7 +585,7 @@ impl State {
                     .size(18)
                     .font(FONT_SEMIBOLD)
                     .color(c.on_surface),
-                text("Limpieza 100% manual y segura")
+                text(s.app_subtitle)
                     .size(13)
                     .color(c.on_surface_variant),
             ]
@@ -512,7 +598,7 @@ impl State {
         let read_only_badge = container(
             row![
                 svg_icon(IconKind::ShieldCheck, 14.0, c.on_secondary_container),
-                text("Solo lectura")
+                text(s.read_only_badge)
                     .size(12)
                     .font(FONT_SEMIBOLD)
                     .color(c.on_secondary_container),
@@ -523,10 +609,20 @@ impl State {
         .padding([5, 10])
         .style(move |_| styles::badge_box(c.secondary_container, c.on_secondary_container, None));
 
+        let lang_picker = pick_list(
+            Language::ALL.as_slice(),
+            Some(self.language),
+            Message::LanguageChanged,
+        )
+        .text_size(12)
+        .padding([6, 10])
+        .style(styles::clean_pick_list_style)
+        .menu_style(styles::clean_menu_style);
+
         let (theme_icon, theme_label) = if self.dark_mode {
-            (IconKind::Sun, "Modo claro")
+            (IconKind::Sun, s.light_mode)
         } else {
-            (IconKind::Moon, "Modo oscuro")
+            (IconKind::Moon, s.dark_mode)
         };
 
         let theme_btn = button(
@@ -541,8 +637,8 @@ impl State {
         .style(styles::secondary_button)
         .on_press(Message::ToggleTheme);
 
-        let right_controls = row![read_only_badge, theme_btn]
-            .spacing(12)
+        let right_controls = row![read_only_badge, lang_picker, theme_btn]
+            .spacing(10)
             .align_y(Alignment::Center);
 
         container(
@@ -556,25 +652,25 @@ impl State {
         .into()
     }
 
-    fn view_setup(&self, c: styles::PaletteColors) -> Element<'_, Message> {
+    fn view_setup<'a>(&'a self, c: styles::PaletteColors, s: &Strings) -> Element<'a, Message> {
         let page_heading = column![
-            text("¿Qué unidad o carpeta quieres analizar?")
+            text(s.setup_heading)
                 .size(24)
                 .font(FONT_BOLD)
                 .color(c.on_surface),
-            text("Visualiza qué programas, carpetas y archivos ocupan tu espacio. El escaneo es de solo lectura y nunca elimina nada sin tu confirmación.")
+            text(s.setup_subtitle)
                 .size(14)
                 .color(c.on_surface_variant),
         ]
         .spacing(6);
 
         let drives_header = row![
-            text("Unidades locales detectadas")
+            text(s.local_drives_title)
                 .size(15)
                 .font(FONT_SEMIBOLD)
                 .color(c.on_surface),
             space::horizontal(),
-            text(format!("{} discos disponibles", self.drives.len()))
+            text(self.language.drives_available(self.drives.len()))
                 .size(12)
                 .font(FONT_MONO)
                 .color(c.on_surface_variant),
@@ -641,7 +737,7 @@ impl State {
                             .font(FONT_MONO)
                             .color(c.on_surface_variant),
                             space::horizontal(),
-                            text(format!("{} libres", format_bytes(d.free_bytes)))
+                            text(self.language.free_space_suffix(&format_bytes(d.free_bytes)))
                                 .size(12)
                                 .font(FONT_MONO)
                                 .color(c.on_surface_variant),
@@ -652,7 +748,7 @@ impl State {
                 )
                 .width(Length::Fill)
                 .padding(16)
-                .style(move |t, s| styles::drive_card(t, s, is_selected))
+                .style(move |t, st| styles::drive_card(t, st, is_selected))
                 .on_press(Message::SelectRoot(d.path.clone()));
 
                 r = r.push(card);
@@ -666,7 +762,7 @@ impl State {
         let custom_folder_card = container(
             row![
                 column![
-                    text("Ruta seleccionada para analizar")
+                    text(s.selected_path_label)
                         .size(12)
                         .font(FONT_SEMIBOLD)
                         .color(c.on_surface_variant),
@@ -682,9 +778,7 @@ impl State {
                 button(
                     row![
                         svg_icon(IconKind::FolderOpen, 17.0, c.on_surface),
-                        text("Elegir otra carpeta")
-                            .size(13)
-                            .font(FONT_SEMIBOLD),
+                        text(s.choose_other_folder).size(13).font(FONT_SEMIBOLD),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -716,11 +810,10 @@ impl State {
             );
         }
 
-        // Right Column: Summary Aside
         let aside_card = container(
             column![
                 column![
-                    text("Destino del análisis")
+                    text(s.analysis_target)
                         .size(12)
                         .font(FONT_SEMIBOLD)
                         .color(c.on_surface_variant),
@@ -739,22 +832,22 @@ impl State {
                     aside_feature_row(
                         IconKind::ShieldCheck,
                         c.secondary,
-                        "Modo solo lectura",
-                        "No borra ni mueve archivos automáticamente.",
+                        s.read_only_title,
+                        s.read_only_desc,
                         c,
                     ),
                     aside_feature_row(
                         IconKind::Apps,
                         c.tertiary,
-                        "Programas y cachés",
-                        "Identifica carpetas reales de cada software.",
+                        s.programs_caches_title,
+                        s.programs_caches_desc,
                         c,
                     ),
                     aside_feature_row(
                         IconKind::Copy,
                         c.primary,
-                        "Duplicados y PDFs",
-                        "Agrupa copias exactas y documentos pesados.",
+                        s.dups_pdfs_title,
+                        s.dups_pdfs_desc,
                         c,
                     ),
                 ]
@@ -762,9 +855,7 @@ impl State {
                 button(
                     row![
                         svg_icon(IconKind::Radar, 18.0, c.on_primary),
-                        text("Iniciar escaneo rápido")
-                            .size(14)
-                            .font(FONT_SEMIBOLD),
+                        text(s.start_fast_scan).size(14).font(FONT_SEMIBOLD),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -799,7 +890,7 @@ impl State {
         .into()
     }
 
-    fn view_scanning(&self, c: styles::PaletteColors) -> Element<'_, Message> {
+    fn view_scanning<'a>(&'a self, c: styles::PaletteColors, s: &Strings) -> Element<'a, Message> {
         let p = &self.progress;
         let elapsed_secs = self
             .scan_started_at
@@ -823,7 +914,7 @@ impl State {
         let pct_label = format!("{:.0}%", estimated_ratio * 100.0);
 
         let current_display = if p.current_path.is_empty() {
-            "Preparando lectura paralela...".to_string()
+            "...".to_string()
         } else {
             p.current_path.clone()
         };
@@ -834,7 +925,7 @@ impl State {
                     .width(8)
                     .height(8)
                     .style(move |_| styles::dot_badge(c.secondary)),
-                text(format!("Escaneando {}", self.selected_target_label()))
+                text(self.language.scanning_target(&self.selected_target_label()))
                     .size(12)
                     .font(FONT_MONO)
                     .color(c.on_surface_variant),
@@ -845,7 +936,7 @@ impl State {
                 .size(24)
                 .font(FONT_BOLD)
                 .color(c.on_surface),
-            text("Leyendo archivos en paralelo sin privilegios de administrador. Las carpetas protegidas del sistema se omiten automáticamente.")
+            text(s.scanning_subtitle)
                 .size(14)
                 .color(c.on_surface_variant),
         ]
@@ -853,7 +944,7 @@ impl State {
 
         let progress_section = column![
             row![
-                text("Progreso del análisis")
+                text(s.scan_progress)
                     .size(12)
                     .font(FONT_SEMIBOLD)
                     .color(c.on_surface_variant),
@@ -871,15 +962,21 @@ impl State {
         .spacing(8);
 
         let metrics_row = row![
-            metric_card("Archivos leídos", format_count(p.files), c.on_surface, c),
-            metric_card("Carpetas revisadas", format_count(p.dirs), c.on_surface, c),
-            metric_card("Tamaño acumulado", format_bytes(p.bytes), c.primary, c),
+            metric_card(s.files_read, format_count(p.files), None, c.on_surface, c),
+            metric_card(s.folders_checked, format_count(p.dirs), None, c.on_surface, c),
+            metric_card(
+                s.accumulated_size,
+                format_bytes(p.bytes),
+                Some(format!("{} {}", s.on_disk_prefix, format_bytes(p.disk_bytes))),
+                c.primary,
+                c,
+            ),
         ]
         .spacing(16);
 
         let path_box = container(
             column![
-                text("Ruta inspeccionada actualmente")
+                text(s.current_inspected_path)
                     .size(12)
                     .font(FONT_SEMIBOLD)
                     .color(c.on_surface_variant),
@@ -895,7 +992,7 @@ impl State {
         .style(styles::path_inspector_box);
 
         let footer = row![
-            text(format!("Tiempo transcurrido: {:02}:{:02}", mins, secs))
+            text(format!("{}: {:02}:{:02}", s.elapsed_time, mins, secs))
                 .size(12)
                 .font(FONT_MONO)
                 .color(c.on_surface_variant),
@@ -903,7 +1000,7 @@ impl State {
             button(
                 row![
                     svg_icon(IconKind::Close, 16.0, c.on_surface),
-                    text("Cancelar escaneo").size(13).font(FONT_SEMIBOLD),
+                    text(s.cancel_scan).size(13).font(FONT_SEMIBOLD),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -944,6 +1041,7 @@ impl State {
         &'a self,
         res: &'a ScanResult,
         c: styles::PaletteColors,
+        s: &Strings,
     ) -> Element<'a, Message> {
         let pdf_bytes: u64 = res
             .categories
@@ -971,15 +1069,15 @@ impl State {
 
         let results_header = row![
             column![
-                text(format!("Resultados de {}", target_title))
+                text(self.language.results_of(&target_title))
                     .size(24)
                     .font(FONT_BOLD)
                     .color(c.on_surface),
                 text(format!(
-                    "{} · {} archivos · {} carpetas · completado en {:.1}s",
+                    "{} · {} · {} · {:.1}s",
                     res.root.display(),
-                    format_count(res.total_files),
-                    format_count(res.total_dirs),
+                    self.language.files_count_label(&format_count(res.total_files)),
+                    self.language.folders_badge(res.total_dirs as usize),
                     res.duration_secs
                 ))
                 .size(12)
@@ -989,14 +1087,36 @@ impl State {
             .spacing(4),
             space::horizontal(),
             row![
-                button(text("Nuevo escaneo").size(13).font(FONT_SEMIBOLD))
-                    .padding([9, 16])
+                button(
+                    row![
+                        svg_icon(IconKind::Download, 15.0, c.on_surface),
+                        text(s.export_csv).size(12).font(FONT_SEMIBOLD),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([9, 13])
+                .style(styles::secondary_button)
+                .on_press(Message::ExportCsv),
+                button(
+                    row![
+                        svg_icon(IconKind::Download, 15.0, c.on_surface),
+                        text(s.export_json).size(12).font(FONT_SEMIBOLD),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([9, 13])
+                .style(styles::secondary_button)
+                .on_press(Message::ExportJson),
+                button(text(s.new_scan).size(13).font(FONT_SEMIBOLD))
+                    .padding([9, 15])
                     .style(styles::secondary_button)
                     .on_press(Message::ResetToSetup),
                 button(
                     row![
                         svg_icon(IconKind::Refresh, 16.0, c.on_primary),
-                        text("Reescanear ahora").size(13).font(FONT_SEMIBOLD),
+                        text(s.rescan_now).size(13).font(FONT_SEMIBOLD),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -1005,47 +1125,50 @@ impl State {
                 .style(styles::primary_button)
                 .on_press(Message::StartScan),
             ]
-            .spacing(10)
+            .spacing(8)
             .align_y(Alignment::Center),
         ]
         .align_y(Alignment::Center);
 
         let kpi_strip = row![
             kpi_card(
-                "Espacio analizado",
+                s.kpi_analysed_space,
                 format_bytes(res.total_bytes),
-                format!("{} carpetas sin permiso", format_count(res.skipped_dirs)),
+                format!(
+                    "{} {} · {}",
+                    s.on_disk_prefix,
+                    format_bytes(res.total_disk_bytes),
+                    self.language
+                        .skipped_dirs_label(&format_count(res.skipped_dirs))
+                ),
                 IconKind::HardDrive,
                 c.tertiary,
                 c.on_surface,
                 c,
             ),
             kpi_card(
-                "Programas detectados",
+                s.kpi_programs_detected,
                 format!("{} apps", res.apps.len()),
-                "Ordenados de mayor a menor peso".to_string(),
+                s.kpi_programs_sub.to_string(),
                 IconKind::Apps,
                 c.primary,
                 c.on_surface,
                 c,
             ),
             kpi_card(
-                "PDFs y documentos",
+                s.kpi_pdfs_docs,
                 format_bytes(pdf_bytes + doc_bytes),
-                format!(
-                    "Solo PDFs: {} ({} archivos)",
-                    format_bytes(pdf_bytes),
-                    res.pdf_files.len()
-                ),
+                self.language
+                    .pdfs_kpi_sub(&format_bytes(pdf_bytes), res.pdf_files.len()),
                 IconKind::Document,
                 c.secondary,
                 c.on_surface,
                 c,
             ),
             kpi_card(
-                "Duplicados exactos",
+                s.kpi_exact_dups,
                 format_bytes(wasted_dup),
-                format!("{} grupos repetidos recuperables", res.duplicates.len()),
+                self.language.dup_groups_sub(res.duplicates.len()),
                 IconKind::Copy,
                 c.error,
                 c.error,
@@ -1057,48 +1180,71 @@ impl State {
         let tabs_bar = column![
             row![
                 underline_tab(
-                    format!("Programas y software ({})", res.apps.len()),
+                    self.language.tab_programs(res.apps.len()),
                     self.active_tab == MainTab::Programs,
                     Message::SwitchTab(MainTab::Programs),
                     c,
                 ),
                 underline_tab(
-                    "Carpetas y tipos",
+                    s.tab_folders_types,
                     self.active_tab == MainTab::FoldersAndTypes,
                     Message::SwitchTab(MainTab::FoldersAndTypes),
                     c,
                 ),
                 underline_tab(
-                    format!(
-                        "Duplicados y pesados ({})",
-                        res.duplicates.len() + res.similar_files.len()
-                    ),
+                    self.language.tab_caches(res.caches.len()),
+                    self.active_tab == MainTab::Caches,
+                    Message::SwitchTab(MainTab::Caches),
+                    c,
+                ),
+                underline_tab(
+                    self.language
+                        .tab_duplicates(res.duplicates.len() + res.similar_files.len()),
                     self.active_tab == MainTab::DuplicatesAndHeavy,
                     Message::SwitchTab(MainTab::DuplicatesAndHeavy),
                     c,
                 ),
             ]
-            .spacing(24),
+            .spacing(22),
             rule::horizontal(1).style(styles::hairline_rule),
         ]
         .spacing(0);
 
         let tab_body = match self.active_tab {
-            MainTab::Programs => self.view_programs_tab(res, c),
-            MainTab::FoldersAndTypes => self.view_folders_tab(res, c),
-            MainTab::DuplicatesAndHeavy => self.view_duplicates_tab(res, c),
+            MainTab::Programs => self.view_programs_tab(res, c, s),
+            MainTab::FoldersAndTypes => self.view_folders_tab(res, c, s),
+            MainTab::Caches => self.view_caches_tab(res, c, s),
+            MainTab::DuplicatesAndHeavy => self.view_duplicates_tab(res, c, s),
         };
 
+        let mut layout_col = column![results_header].spacing(16);
+
+        if let Some((ok, msg)) = &self.export_notice {
+            let (bg, fg) = if *ok {
+                (c.secondary_container, c.on_secondary_container)
+            } else {
+                (c.error_container, c.on_error_container)
+            };
+            layout_col = layout_col.push(
+                container(text(msg).size(12).font(FONT_MONO).color(fg))
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .style(move |_| styles::badge_box(bg, fg, None)),
+            );
+        }
+
+        layout_col = layout_col
+            .push(kpi_strip)
+            .push(tabs_bar)
+            .push(tab_body)
+            .height(Length::Fill);
+
         container(
-            container(
-                column![results_header, kpi_strip, tabs_bar, tab_body]
-                    .spacing(20)
-                    .height(Length::Fill),
-            )
-            .max_width(1200)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding([24, 24]),
+            container(layout_col)
+                .max_width(1200)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding([24, 24]),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -1110,6 +1256,7 @@ impl State {
         &'a self,
         res: &'a ScanResult,
         c: styles::PaletteColors,
+        s: &Strings,
     ) -> Element<'a, Message> {
         let query = self.app_search.trim().to_ascii_lowercase();
         let filtered: Vec<&AppEntry> = res
@@ -1131,24 +1278,21 @@ impl State {
         let search_input = container(
             row![
                 svg_icon(IconKind::Search, 16.0, c.on_surface_variant),
-                text_input(
-                    "Buscar programa o carpeta (ej. Chrome, Docker, npm...)",
-                    &self.app_search
-                )
-                .on_input(Message::AppSearchChanged)
-                .size(14)
-                .padding([8, 4])
-                .style(|t, _s| {
-                    let c = styles::colors(t);
-                    text_input::Style {
-                        background: iced::Background::Color(Color::TRANSPARENT),
-                        border: iced::Border::default(),
-                        icon: c.on_surface_variant,
-                        placeholder: c.on_surface_variant,
-                        value: c.on_surface,
-                        selection: c.primary_container,
-                    }
-                }),
+                text_input(s.search_program_placeholder, &self.app_search)
+                    .on_input(Message::AppSearchChanged)
+                    .size(14)
+                    .padding([8, 4])
+                    .style(|t, _st| {
+                        let c = styles::colors(t);
+                        text_input::Style {
+                            background: iced::Background::Color(Color::TRANSPARENT),
+                            border: iced::Border::default(),
+                            icon: c.on_surface_variant,
+                            placeholder: c.on_surface_variant,
+                            value: c.on_surface,
+                            selection: c.primary_container,
+                        }
+                    }),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -1160,36 +1304,32 @@ impl State {
         let search_bar = row![
             search_input,
             space::horizontal(),
-            text(format!(
-                "Mostrando {} de {} programas · Haz clic en una fila para ver sus carpetas",
-                filtered.len(),
-                res.apps.len()
-            ))
-            .size(13)
-            .color(c.on_surface_variant),
+            text(self.language.showing_programs(filtered.len(), res.apps.len()))
+                .size(13)
+                .color(c.on_surface_variant),
         ]
         .spacing(16)
         .align_y(Alignment::Center);
 
         let table_header = container(
             row![
-                text("Programa / Origen")
+                text(s.col_program_origin)
                     .size(12)
                     .font(FONT_SEMIBOLD)
                     .color(c.on_surface_variant)
                     .width(Length::FillPortion(5)),
-                text("Proporción del disco")
+                text(s.col_disk_proportion)
                     .size(12)
                     .font(FONT_SEMIBOLD)
                     .color(c.on_surface_variant)
-                    .width(Length::FillPortion(4)),
-                text("Tamaño")
+                    .width(Length::FillPortion(3)),
+                text(s.col_size)
                     .size(12)
                     .font(FONT_SEMIBOLD)
                     .color(c.on_surface_variant)
                     .align_x(Alignment::End)
                     .width(Length::FillPortion(2)),
-                text("Carpetas")
+                text(s.col_folders)
                     .size(12)
                     .font(FONT_SEMIBOLD)
                     .color(c.on_surface_variant)
@@ -1209,7 +1349,7 @@ impl State {
         if filtered.is_empty() {
             rows_col = rows_col.push(
                 container(
-                    text("No se encontraron programas que coincidan con tu búsqueda.")
+                    text(s.no_programs_match)
                         .size(14)
                         .color(c.on_surface_variant),
                 )
@@ -1229,7 +1369,8 @@ impl State {
                 0.0
             };
 
-            let icon_widget: Element<'a, Message> = if let Some(handle) = self.app_icons.get(&app.id) {
+            let icon_widget: Element<'a, Message> = if let Some(handle) = self.app_icons.get(&app.id)
+            {
                 image(handle.clone()).width(36).height(36).into()
             } else {
                 fallback_app_badge(app, c)
@@ -1241,9 +1382,9 @@ impl State {
                 (true, false) => format!("v{}", app.version),
                 (true, true) => {
                     if app.from_registry {
-                        "Aplicación instalada".to_string()
+                        s.installed_app.to_string()
                     } else {
-                        "Detectado en disco".to_string()
+                        s.detected_on_disk.to_string()
                     }
                 }
             };
@@ -1256,12 +1397,7 @@ impl State {
                 c.secondary
             };
 
-            let folders_count_text = if app.folders.len() == 1 {
-                "1 carpeta".to_string()
-            } else {
-                format!("{} carpetas", app.folders.len())
-            };
-
+            let folders_count_text = self.language.folders_badge(app.folders.len());
             let chevron = if expanded {
                 IconKind::ChevronUp
             } else {
@@ -1300,13 +1436,26 @@ impl State {
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center)
-                    .width(Length::FillPortion(4)),
-                    text(format_bytes(app.total_bytes))
-                        .size(13)
+                    .width(Length::FillPortion(3)),
+                    column![
+                        text(format_bytes(app.total_bytes))
+                            .size(13)
+                            .font(FONT_MONO)
+                            .color(c.on_surface)
+                            .align_x(Alignment::End),
+                        text(format!(
+                            "{} {}",
+                            s.on_disk_prefix,
+                            format_bytes(app.total_disk_bytes)
+                        ))
+                        .size(11)
                         .font(FONT_MONO)
-                        .color(c.on_surface)
-                        .align_x(Alignment::End)
-                        .width(Length::FillPortion(2)),
+                        .color(c.on_surface_variant)
+                        .align_x(Alignment::End),
+                    ]
+                    .align_x(Alignment::End)
+                    .spacing(2)
+                    .width(Length::FillPortion(2)),
                     row![
                         space::horizontal(),
                         container(
@@ -1356,20 +1505,30 @@ impl State {
                             .spacing(2)
                             .width(Length::Fill),
                             row![
-                                text(format!(
-                                    "{} · {} archivos",
-                                    format_bytes(f.bytes),
-                                    format_count(f.file_count)
-                                ))
-                                .size(12)
-                                .font(FONT_MONO)
-                                .color(c.on_surface_variant),
+                                column![
+                                    text(format!(
+                                        "{} ({} {})",
+                                        format_bytes(f.bytes),
+                                        s.on_disk_prefix,
+                                        format_bytes(f.disk_bytes)
+                                    ))
+                                    .size(12)
+                                    .font(FONT_MONO)
+                                    .color(c.on_surface),
+                                    text(
+                                        self.language
+                                            .files_count_label(&format_count(f.file_count))
+                                    )
+                                    .size(11)
+                                    .font(FONT_MONO)
+                                    .color(c.on_surface_variant),
+                                ]
+                                .align_x(Alignment::End)
+                                .spacing(1),
                                 button(
                                     row![
                                         svg_icon(IconKind::FolderOpen, 14.0, c.primary),
-                                        text("Abrir carpeta")
-                                            .size(12)
-                                            .font(FONT_SEMIBOLD),
+                                        text(s.open_folder).size(12).font(FONT_SEMIBOLD),
                                     ]
                                     .spacing(6)
                                     .align_y(Alignment::Center),
@@ -1386,12 +1545,10 @@ impl State {
                     );
                 }
 
-                let details_panel = container(
-                    row![
-                        space::horizontal().width(48),
-                        folder_rows.width(Length::Fill),
-                    ]
-                )
+                let details_panel = container(row![
+                    space::horizontal().width(48),
+                    folder_rows.width(Length::Fill),
+                ])
                 .padding([12, 16])
                 .width(Length::Fill)
                 .style(move |t| container::Style {
@@ -1424,24 +1581,204 @@ impl State {
             .into()
     }
 
+    fn view_caches_tab<'a>(
+        &'a self,
+        res: &'a ScanResult,
+        c: styles::PaletteColors,
+        s: &Strings,
+    ) -> Element<'a, Message> {
+        let filtered: Vec<&model::CacheEntry> = res
+            .caches
+            .iter()
+            .filter(|cache| match self.cache_filter {
+                CacheFilter::All => true,
+                CacheFilter::Browser => cache.category == CacheCategory::Browser,
+                CacheFilter::Packages => cache.category == CacheCategory::PackageManager,
+                CacheFilter::Temp => cache.category == CacheCategory::Temporary,
+            })
+            .collect();
+
+        let total_cache_bytes: u64 = filtered.iter().map(|x| x.bytes).sum();
+        let total_cache_disk: u64 = filtered.iter().map(|x| x.disk_bytes).sum();
+
+        let filter_row = row![
+            subtab_btn(
+                s.cache_all,
+                self.cache_filter == CacheFilter::All,
+                Message::SetCacheFilter(CacheFilter::All),
+            ),
+            subtab_btn(
+                s.cache_browser,
+                self.cache_filter == CacheFilter::Browser,
+                Message::SetCacheFilter(CacheFilter::Browser),
+            ),
+            subtab_btn(
+                s.cache_packages,
+                self.cache_filter == CacheFilter::Packages,
+                Message::SetCacheFilter(CacheFilter::Packages),
+            ),
+            subtab_btn(
+                s.cache_temp,
+                self.cache_filter == CacheFilter::Temp,
+                Message::SetCacheFilter(CacheFilter::Temp),
+            ),
+            space::horizontal(),
+            text(format!(
+                "{} {} ({} {})",
+                s.logical_prefix,
+                format_bytes(total_cache_bytes),
+                s.on_disk_prefix,
+                format_bytes(total_cache_disk)
+            ))
+            .size(12)
+            .font(FONT_MONO)
+            .color(c.primary),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if filtered.is_empty() {
+            return column![
+                filter_row,
+                container(
+                    text(s.no_caches_found)
+                        .size(14)
+                        .color(c.on_surface_variant)
+                )
+                .padding(24)
+                .width(Length::Fill)
+                .style(styles::panel_lowest)
+            ]
+            .spacing(12)
+            .height(Length::Fill)
+            .into();
+        }
+
+        let header = container(
+            row![
+                svg_icon(IconKind::Layers, 16.0, c.primary),
+                text(s.caches_header_desc)
+                    .size(13)
+                    .color(c.on_surface_variant),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([12, 16])
+        .width(Length::Fill)
+        .style(styles::table_header_bar);
+
+        let mut list = column![].spacing(0).width(Length::Fill);
+        for (idx, cache) in filtered.iter().enumerate() {
+            if idx > 0 {
+                list = list.push(rule::horizontal(1).style(styles::hairline_rule));
+            }
+            let p = cache.path.clone();
+            let (bg, fg) = match cache.category {
+                CacheCategory::Browser => (c.tertiary_container, c.on_tertiary_container),
+                CacheCategory::PackageManager => (c.primary_container, c.on_primary_container),
+                CacheCategory::Temporary => (c.secondary_container, c.on_secondary_container),
+            };
+            let cat_label = self.language.cache_category_label(cache.category);
+
+            list = list.push(
+                container(
+                    row![
+                        container(
+                            text(cat_label)
+                                .size(11)
+                                .font(FONT_SEMIBOLD)
+                                .color(fg)
+                        )
+                        .padding([4, 8])
+                        .style(move |_| styles::badge_box(bg, fg, None)),
+                        column![
+                            text(&cache.name)
+                                .size(14)
+                                .font(FONT_SEMIBOLD)
+                                .color(c.on_surface),
+                            text(cache.path.to_string_lossy().to_string())
+                                .size(12)
+                                .font(FONT_MONO)
+                                .color(c.on_surface_variant),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        column![
+                            text(format_bytes(cache.bytes))
+                                .size(13)
+                                .font(FONT_MONO)
+                                .color(c.on_surface),
+                            text(format!(
+                                "{} {} · {}",
+                                s.on_disk_prefix,
+                                format_bytes(cache.disk_bytes),
+                                self.language
+                                    .files_count_label(&format_count(cache.file_count))
+                            ))
+                            .size(11)
+                            .font(FONT_MONO)
+                            .color(c.on_surface_variant),
+                        ]
+                        .align_x(Alignment::End)
+                        .spacing(2),
+                        button(
+                            row![
+                                svg_icon(IconKind::FolderOpen, 14.0, c.primary),
+                                text(s.open_folder).size(12).font(FONT_SEMIBOLD),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 10])
+                        .style(styles::link_action_button)
+                        .on_press(Message::OpenFolder(p)),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding([12, 16])
+                .width(Length::Fill),
+            );
+        }
+
+        let card = container(
+            column![
+                header,
+                rule::horizontal(1).style(styles::hairline_rule),
+                scrollable(list).height(Length::Fill).width(Length::Fill),
+            ]
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(styles::panel_lowest);
+
+        column![filter_row, card]
+            .spacing(12)
+            .height(Length::Fill)
+            .into()
+    }
+
     fn view_folders_tab<'a>(
         &'a self,
         res: &'a ScanResult,
         c: styles::PaletteColors,
+        s: &Strings,
     ) -> Element<'a, Message> {
         let sub_nav = row![
             subtab_btn(
-                "Explorar carpetas",
+                s.subtab_explore_folders,
                 self.folder_subtab == FolderSubTab::Browser,
                 Message::SwitchFolderSubTab(FolderSubTab::Browser),
             ),
             subtab_btn(
-                "Distribución por tipo de archivo",
+                s.subtab_dist_by_type,
                 self.folder_subtab == FolderSubTab::Categories,
                 Message::SwitchFolderSubTab(FolderSubTab::Categories),
             ),
             subtab_btn(
-                format!("Todos mis PDFs ({})", res.pdf_files.len()),
+                self.language.all_pdfs_tab(res.pdf_files.len()),
                 self.folder_subtab == FolderSubTab::PdfList,
                 Message::SwitchFolderSubTab(FolderSubTab::PdfList),
             ),
@@ -1449,9 +1786,9 @@ impl State {
         .spacing(8);
 
         let body: Element<'a, Message> = match self.folder_subtab {
-            FolderSubTab::Browser => self.view_folder_browser(res, c),
-            FolderSubTab::Categories => self.view_categories_summary(res, c),
-            FolderSubTab::PdfList => self.view_pdf_list(res, c),
+            FolderSubTab::Browser => self.view_folder_browser(res, c, s),
+            FolderSubTab::Categories => self.view_categories_summary(res, c, s),
+            FolderSubTab::PdfList => self.view_pdf_list(res, c, s),
         };
 
         column![sub_nav, body].spacing(14).height(Length::Fill).into()
@@ -1461,6 +1798,7 @@ impl State {
         &'a self,
         res: &'a ScanResult,
         c: styles::PaletteColors,
+        s: &Strings,
     ) -> Element<'a, Message> {
         let mut shortcuts_row = row![].spacing(8);
         for sc in res.user_shortcuts.iter().take(7) {
@@ -1471,9 +1809,10 @@ impl State {
                     column![
                         text(&sc.label).size(12).font(FONT_SEMIBOLD),
                         text(format!(
-                            "{} · {} arch.",
+                            "{} ({} {})",
                             format_bytes(sc.bytes),
-                            format_count(sc.file_count)
+                            s.on_disk_prefix,
+                            format_bytes(sc.disk_bytes),
                         ))
                         .size(11)
                         .font(FONT_MONO),
@@ -1481,7 +1820,7 @@ impl State {
                     .spacing(2),
                 )
                 .padding([7, 12])
-                .style(move |t, s| styles::subtab_button(t, s, active))
+                .style(move |t, st| styles::subtab_button(t, st, active))
                 .on_press(Message::NavigateBrowse(p)),
             );
         }
@@ -1498,7 +1837,7 @@ impl State {
                 button(
                     row![
                         svg_icon(IconKind::ArrowUp, 15.0, c.on_surface),
-                        text("Subir nivel").size(12).font(FONT_SEMIBOLD),
+                        text(s.go_up_level).size(12).font(FONT_SEMIBOLD),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -1523,7 +1862,7 @@ impl State {
             button(
                 row![
                     svg_icon(IconKind::FolderOpen, 15.0, c.on_surface),
-                    text(OPEN_DIR_LABEL).size(12).font(FONT_SEMIBOLD),
+                    text(s.open_in_manager).size(12).font(FONT_SEMIBOLD),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -1536,7 +1875,7 @@ impl State {
         let parent_size = res
             .folder_stats
             .get(&cur_dir)
-            .map(|s| s.bytes)
+            .map(|st| st.bytes)
             .unwrap_or(res.total_bytes)
             .max(1);
 
@@ -1569,10 +1908,10 @@ impl State {
                                             .size(14)
                                             .font(FONT_SEMIBOLD)
                                             .color(c.on_surface),
-                                        text(format!(
-                                            "{} archivos",
-                                            format_count(item.file_count)
-                                        ))
+                                        text(
+                                            self.language
+                                                .files_count_label(&format_count(item.file_count))
+                                        )
                                         .size(11)
                                         .font(FONT_MONO)
                                         .color(c.on_surface_variant),
@@ -1593,12 +1932,22 @@ impl State {
                                     .girth(6)
                                     .style(move |t| styles::bar_style(t, c.tertiary))
                                     .length(Length::Fill),
-                                text(format_bytes(item.size))
-                                    .size(12)
+                                column![
+                                    text(format_bytes(item.size))
+                                        .size(12)
+                                        .font(FONT_MONO)
+                                        .color(c.on_surface),
+                                    text(format!(
+                                        "{} {}",
+                                        s.on_disk_prefix,
+                                        format_bytes(item.disk_size)
+                                    ))
+                                    .size(10)
                                     .font(FONT_MONO)
-                                    .color(c.on_surface)
-                                    .align_x(Alignment::End)
-                                    .width(78),
+                                    .color(c.on_surface_variant),
+                                ]
+                                .align_x(Alignment::End)
+                                .width(120),
                             ]
                             .spacing(10)
                             .align_y(Alignment::Center)
@@ -1606,7 +1955,7 @@ impl State {
                             button(
                                 row![
                                     svg_icon(IconKind::FolderOpen, 14.0, c.primary),
-                                    text("Abrir").size(12).font(FONT_SEMIBOLD),
+                                    text(s.open_short).size(12).font(FONT_SEMIBOLD),
                                 ]
                                 .spacing(5)
                                 .align_y(Alignment::Center),
@@ -1626,7 +1975,7 @@ impl State {
                 let cat = FileCategory::from_extension(&item.ext);
                 let (cat_icon, tint) = category_visuals(cat, c);
                 let ext_label = if item.ext.is_empty() {
-                    "ARCHIVO".to_string()
+                    "FILE".to_string()
                 } else {
                     item.ext.to_ascii_uppercase()
                 };
@@ -1676,7 +2025,7 @@ impl State {
                             button(
                                 row![
                                     svg_icon(IconKind::FolderOpen, 14.0, c.primary),
-                                    text(REVEAL_LABEL).size(12).font(FONT_SEMIBOLD),
+                                    text(s.reveal_in_manager).size(12).font(FONT_SEMIBOLD),
                                 ]
                                 .spacing(5)
                                 .align_y(Alignment::Center),
@@ -1694,12 +2043,10 @@ impl State {
             }
         }
 
-        let table_card = container(
-            scrollable(list).height(Length::Fill).width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(styles::panel_lowest);
+        let table_card = container(scrollable(list).height(Length::Fill).width(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(styles::panel_lowest);
 
         column![
             scrollable(shortcuts_row)
@@ -1719,6 +2066,7 @@ impl State {
         &'a self,
         res: &'a ScanResult,
         c: styles::PaletteColors,
+        s: &Strings,
     ) -> Element<'a, Message> {
         let total = res.total_bytes.max(1);
         let mut col = column![].spacing(0).width(Length::Fill);
@@ -1743,14 +2091,17 @@ impl State {
                             Some(c.outline_variant),
                         )),
                     column![
-                        text(cat.label())
+                        text(self.language.category_label(*cat))
                             .size(14)
                             .font(FONT_SEMIBOLD)
                             .color(c.on_surface),
-                        text(format!("{} archivos", format_count(stats.count)))
-                            .size(12)
-                            .font(FONT_MONO)
-                            .color(c.on_surface_variant),
+                        text(
+                            self.language
+                                .files_count_label(&format_count(stats.count))
+                        )
+                        .size(12)
+                        .font(FONT_MONO)
+                        .color(c.on_surface_variant),
                     ]
                     .spacing(2),
                 ]
@@ -1771,20 +2122,30 @@ impl State {
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center)
-                .width(Length::FillPortion(4)),
-                text(format_bytes(stats.bytes))
-                    .size(13)
+                .width(Length::FillPortion(3)),
+                column![
+                    text(format_bytes(stats.bytes))
+                        .size(13)
+                        .font(FONT_MONO)
+                        .color(c.on_surface),
+                    text(format!(
+                        "{} {}",
+                        s.on_disk_prefix,
+                        format_bytes(stats.disk_bytes)
+                    ))
+                    .size(11)
                     .font(FONT_MONO)
-                    .color(c.on_surface)
-                    .align_x(Alignment::End)
-                    .width(Length::FillPortion(2)),
+                    .color(c.on_surface_variant),
+                ]
+                .align_x(Alignment::End)
+                .width(Length::FillPortion(2)),
             ]
             .spacing(16)
             .align_y(Alignment::Center);
 
             if *cat == FileCategory::Pdf {
                 row_content = row_content.push(
-                    button(text("Ver lista de PDFs").size(12).font(FONT_SEMIBOLD))
+                    button(text(s.see_pdf_list).size(12).font(FONT_SEMIBOLD))
                         .padding([6, 12])
                         .style(styles::link_action_button)
                         .on_press(Message::SwitchFolderSubTab(FolderSubTab::PdfList)),
@@ -1799,7 +2160,7 @@ impl State {
         container(
             column![
                 container(
-                    text("Distribución por tipo de archivo")
+                    text(s.subtab_dist_by_type)
                         .size(15)
                         .font(FONT_SEMIBOLD)
                         .color(c.on_surface)
@@ -1822,6 +2183,7 @@ impl State {
         &'a self,
         res: &'a ScanResult,
         c: styles::PaletteColors,
+        s: &Strings,
     ) -> Element<'a, Message> {
         let q = self.pdf_search.trim().to_ascii_lowercase();
         let filtered: Vec<&FileEntryInfo> = res
@@ -1838,11 +2200,11 @@ impl State {
             container(
                 row![
                     svg_icon(IconKind::Search, 16.0, c.on_surface_variant),
-                    text_input("Buscar archivo PDF...", &self.pdf_search)
+                    text_input(s.search_pdf_placeholder, &self.pdf_search)
                         .on_input(Message::PdfSearchChanged)
                         .size(14)
                         .padding([8, 4])
-                        .style(|t, _s| {
+                        .style(|t, _st| {
                             let c = styles::colors(t);
                             text_input::Style {
                                 background: iced::Background::Color(Color::TRANSPARENT),
@@ -1861,13 +2223,10 @@ impl State {
             .width(Length::FillPortion(3))
             .style(styles::panel_lowest),
             space::horizontal(),
-            text(format!(
-                "{} PDFs (>= 50 KB) ordenados por tamaño",
-                filtered.len()
-            ))
-            .size(12)
-            .font(FONT_MONO)
-            .color(c.on_surface_variant),
+            text(format!("{} PDFs (>= 50 KB)", filtered.len()))
+                .size(12)
+                .font(FONT_MONO)
+                .color(c.on_surface_variant),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
@@ -1903,14 +2262,25 @@ impl State {
                         ]
                         .spacing(2)
                         .width(Length::Fill),
-                        text(format_bytes(pdf.size))
-                            .size(13)
+                        column![
+                            text(format_bytes(pdf.size))
+                                .size(13)
+                                .font(FONT_MONO)
+                                .color(c.on_surface),
+                            text(format!(
+                                "{} {}",
+                                s.on_disk_prefix,
+                                format_bytes(pdf.disk_size)
+                            ))
+                            .size(11)
                             .font(FONT_MONO)
-                            .color(c.on_surface),
+                            .color(c.on_surface_variant),
+                        ]
+                        .align_x(Alignment::End),
                         button(
                             row![
                                 svg_icon(IconKind::FolderOpen, 14.0, c.primary),
-                                text(REVEAL_LABEL).size(12).font(FONT_SEMIBOLD),
+                                text(s.reveal_in_manager).size(12).font(FONT_SEMIBOLD),
                             ]
                             .spacing(6)
                             .align_y(Alignment::Center),
@@ -1927,12 +2297,10 @@ impl State {
             );
         }
 
-        let table_card = container(
-            scrollable(list).height(Length::Fill).width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(styles::panel_lowest);
+        let table_card = container(scrollable(list).height(Length::Fill).width(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(styles::panel_lowest);
 
         column![search, table_card]
             .spacing(12)
@@ -1944,20 +2312,21 @@ impl State {
         &'a self,
         res: &'a ScanResult,
         c: styles::PaletteColors,
+        s: &Strings,
     ) -> Element<'a, Message> {
         let sub_nav = row![
             subtab_btn(
-                format!("Duplicados exactos ({})", res.duplicates.len()),
+                self.language.subtab_exact_dups(res.duplicates.len()),
                 self.dup_subtab == DupSubTab::ExactDuplicates,
                 Message::SwitchDupSubTab(DupSubTab::ExactDuplicates),
             ),
             subtab_btn(
-                format!("Nombres similares ({})", res.similar_files.len()),
+                self.language.subtab_similar_names(res.similar_files.len()),
                 self.dup_subtab == DupSubTab::SimilarNames,
                 Message::SwitchDupSubTab(DupSubTab::SimilarNames),
             ),
             subtab_btn(
-                format!("Archivos más pesados ({})", res.heavy_files.len()),
+                self.language.subtab_heavy_files(res.heavy_files.len()),
                 self.dup_subtab == DupSubTab::HeavyFiles,
                 Message::SwitchDupSubTab(DupSubTab::HeavyFiles),
             ),
@@ -1965,9 +2334,9 @@ impl State {
         .spacing(8);
 
         let body: Element<'a, Message> = match self.dup_subtab {
-            DupSubTab::ExactDuplicates => self.view_exact_duplicates(res, c),
-            DupSubTab::SimilarNames => self.view_similar_files(res, c),
-            DupSubTab::HeavyFiles => self.view_heavy_files(res, c),
+            DupSubTab::ExactDuplicates => self.view_exact_duplicates(res, c, s),
+            DupSubTab::SimilarNames => self.view_similar_files(res, c, s),
+            DupSubTab::HeavyFiles => self.view_heavy_files(res, c, s),
         };
 
         column![sub_nav, body].spacing(14).height(Length::Fill).into()
@@ -1977,10 +2346,11 @@ impl State {
         &'a self,
         res: &'a ScanResult,
         c: styles::PaletteColors,
+        s: &Strings,
     ) -> Element<'a, Message> {
         if res.duplicates.is_empty() {
             return container(
-                text("No se detectaron archivos idénticos repetidos (>= 512 KB).")
+                text(s.no_exact_dups)
                     .size(14)
                     .color(c.on_surface_variant),
             )
@@ -1994,15 +2364,15 @@ impl State {
         let header = container(
             row![
                 text(format!(
-                    "{} grupos de duplicados exactos ({} recuperables)",
-                    res.duplicates.len(),
+                    "{} ({})",
+                    self.language.dup_groups_sub(res.duplicates.len()),
                     format_bytes(total_wasted)
                 ))
                 .size(14)
                 .font(FONT_SEMIBOLD)
                 .color(c.on_surface),
                 space::horizontal(),
-                text("Verificados con hash BLAKE3")
+                text(s.verified_blake3)
                     .size(12)
                     .font(FONT_MONO)
                     .color(c.on_surface_variant),
@@ -2039,7 +2409,7 @@ impl State {
                         button(
                             row![
                                 svg_icon(IconKind::FolderOpen, 14.0, c.primary),
-                                text(REVEAL_LABEL).size(12).font(FONT_SEMIBOLD),
+                                text(s.reveal_in_manager).size(12).font(FONT_SEMIBOLD),
                             ]
                             .spacing(5)
                             .align_y(Alignment::Center),
@@ -2058,7 +2428,7 @@ impl State {
                     column![
                         row![
                             container(
-                                text(format!("{} copias", grp.paths.len()))
+                                text(format!("x{}", grp.paths.len()))
                                     .size(11)
                                     .font(FONT_MONO)
                                     .color(c.on_error_container)
@@ -2075,7 +2445,7 @@ impl State {
                                 .color(c.on_surface)
                                 .width(Length::Fill),
                             text(format!(
-                                "{} c/u · {} extra",
+                                "{} · +{}",
                                 format_bytes(grp.file_size),
                                 format_bytes(grp.wasted_bytes)
                             ))
@@ -2112,10 +2482,11 @@ impl State {
         &'a self,
         res: &'a ScanResult,
         c: styles::PaletteColors,
+        s: &Strings,
     ) -> Element<'a, Message> {
         if res.similar_files.is_empty() {
             return container(
-                text("No se detectaron archivos con nombres similares o versiones repetidas (>= 512 KB).")
+                text(s.no_similar_files)
                     .size(14)
                     .color(c.on_surface_variant),
             )
@@ -2154,7 +2525,7 @@ impl State {
                         button(
                             row![
                                 svg_icon(IconKind::FolderOpen, 14.0, c.primary),
-                                text(REVEAL_LABEL).size(12).font(FONT_SEMIBOLD),
+                                text(s.reveal_in_manager).size(12).font(FONT_SEMIBOLD),
                             ]
                             .spacing(5)
                             .align_y(Alignment::Center),
@@ -2173,7 +2544,7 @@ impl State {
                     column![
                         row![
                             container(
-                                text(format!("{} similares", grp.files.len()))
+                                text(format!("x{}", grp.files.len()))
                                     .size(11)
                                     .font(FONT_MONO)
                                     .color(c.on_primary_container)
@@ -2189,7 +2560,7 @@ impl State {
                                 .font(FONT_SEMIBOLD)
                                 .color(c.on_surface)
                                 .width(Length::Fill),
-                            text(format!("Total grupo: {}", format_bytes(grp.total_bytes)))
+                            text(format_bytes(grp.total_bytes))
                                 .size(13)
                                 .font(FONT_MONO)
                                 .color(c.primary),
@@ -2216,6 +2587,7 @@ impl State {
         &'a self,
         res: &'a ScanResult,
         c: styles::PaletteColors,
+        s: &Strings,
     ) -> Element<'a, Message> {
         let q = self.heavy_search.trim().to_ascii_lowercase();
         let filtered: Vec<&FileEntryInfo> = res
@@ -2239,33 +2611,33 @@ impl State {
 
         let filters = row![
             subtab_btn(
-                "Todos",
+                s.filter_all,
                 self.heavy_filter == HeavyFilter::All,
                 Message::SetHeavyFilter(HeavyFilter::All),
             ),
             subtab_btn(
-                "Solo PDF",
+                s.filter_only_pdf,
                 self.heavy_filter == HeavyFilter::Pdf,
                 Message::SetHeavyFilter(HeavyFilter::Pdf),
             ),
             subtab_btn(
-                "Videos",
+                s.filter_videos,
                 self.heavy_filter == HeavyFilter::Videos,
                 Message::SetHeavyFilter(HeavyFilter::Videos),
             ),
             subtab_btn(
-                "Instaladores / ZIP",
+                s.filter_installers_zip,
                 self.heavy_filter == HeavyFilter::Installers,
                 Message::SetHeavyFilter(HeavyFilter::Installers),
             ),
             container(
                 row![
                     svg_icon(IconKind::Search, 15.0, c.on_surface_variant),
-                    text_input("Filtrar por nombre o ruta...", &self.heavy_search)
+                    text_input(s.filter_name_path_placeholder, &self.heavy_search)
                         .on_input(Message::HeavySearchChanged)
                         .size(13)
                         .padding([7, 4])
-                        .style(|t, _s| {
+                        .style(|t, _st| {
                             let c = styles::colors(t);
                             text_input::Style {
                                 background: iced::Background::Color(Color::TRANSPARENT),
@@ -2319,14 +2691,25 @@ impl State {
                         ]
                         .spacing(2)
                         .width(Length::Fill),
-                        text(format_bytes(f.size))
-                            .size(13)
+                        column![
+                            text(format_bytes(f.size))
+                                .size(13)
+                                .font(FONT_MONO)
+                                .color(c.on_surface),
+                            text(format!(
+                                "{} {}",
+                                s.on_disk_prefix,
+                                format_bytes(f.disk_size)
+                            ))
+                            .size(11)
                             .font(FONT_MONO)
-                            .color(c.on_surface),
+                            .color(c.on_surface_variant),
+                        ]
+                        .align_x(Alignment::End),
                         button(
                             row![
                                 svg_icon(IconKind::FolderOpen, 14.0, c.primary),
-                                text(REVEAL_LABEL).size(12).font(FONT_SEMIBOLD),
+                                text(s.reveal_in_manager).size(12).font(FONT_SEMIBOLD),
                             ]
                             .spacing(5)
                             .align_y(Alignment::Center),
@@ -2343,12 +2726,10 @@ impl State {
             );
         }
 
-        let table_card = container(
-            scrollable(list).height(Length::Fill).width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(styles::panel_lowest);
+        let table_card = container(scrollable(list).height(Length::Fill).width(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(styles::panel_lowest);
 
         column![filters, table_card]
             .spacing(12)
@@ -2383,23 +2764,33 @@ fn aside_feature_row<'a>(
 fn metric_card<'a>(
     label: &'a str,
     value: String,
+    subtitle: Option<String>,
     val_color: Color,
     c: styles::PaletteColors,
 ) -> Element<'a, Message> {
-    container(
-        column![
-            text(label)
-                .size(12)
-                .font(FONT_SEMIBOLD)
+    let mut col = column![
+        text(label)
+            .size(12)
+            .font(FONT_SEMIBOLD)
+            .color(c.on_surface_variant),
+        text(value).size(28).font(FONT_BOLD).color(val_color),
+    ]
+    .spacing(4);
+
+    if let Some(sub) = subtitle {
+        col = col.push(
+            text(sub)
+                .size(11)
+                .font(FONT_MONO)
                 .color(c.on_surface_variant),
-            text(value).size(30).font(FONT_BOLD).color(val_color),
-        ]
-        .spacing(4),
-    )
-    .padding(16)
-    .width(Length::Fill)
-    .style(styles::panel_lowest)
-    .into()
+        );
+    }
+
+    container(col)
+        .padding(16)
+        .width(Length::Fill)
+        .style(styles::panel_lowest)
+        .into()
 }
 
 fn kpi_card<'a>(
@@ -2462,7 +2853,7 @@ fn underline_tab<'a>(
         .spacing(10),
     )
     .padding([4, 0])
-    .style(move |t, s| styles::transparent_tab_button(t, s, active))
+    .style(move |t, st| styles::transparent_tab_button(t, st, active))
     .on_press(msg)
     .into()
 }
@@ -2474,7 +2865,7 @@ fn subtab_btn<'a>(
 ) -> Element<'a, Message> {
     button(text(label.into()).size(12).font(FONT_SEMIBOLD))
         .padding([7, 13])
-        .style(move |t, s| styles::subtab_button(t, s, active))
+        .style(move |t, st| styles::subtab_button(t, st, active))
         .on_press(msg)
         .into()
 }

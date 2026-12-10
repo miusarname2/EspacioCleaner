@@ -32,6 +32,7 @@ pub struct ScanControl {
     pub files_scanned: Arc<AtomicU64>,
     pub dirs_scanned: Arc<AtomicU64>,
     pub bytes_scanned: Arc<AtomicU64>,
+    pub disk_bytes_scanned: Arc<AtomicU64>,
     pub current_path: Arc<Mutex<String>>,
     pub phase_label: Arc<Mutex<String>>,
 }
@@ -43,6 +44,7 @@ impl ScanControl {
             files_scanned: Arc::new(AtomicU64::new(0)),
             dirs_scanned: Arc::new(AtomicU64::new(0)),
             bytes_scanned: Arc::new(AtomicU64::new(0)),
+            disk_bytes_scanned: Arc::new(AtomicU64::new(0)),
             current_path: Arc::new(Mutex::new(String::new())),
             phase_label: Arc::new(Mutex::new("Escaneando archivos...".to_string())),
         }
@@ -66,6 +68,9 @@ impl ScanControl {
             bytes: self
                 .bytes_scanned
                 .load(std::sync::atomic::Ordering::Relaxed),
+            disk_bytes: self
+                .disk_bytes_scanned
+                .load(std::sync::atomic::Ordering::Relaxed),
             current_path: self
                 .current_path
                 .lock()
@@ -85,6 +90,7 @@ pub struct ProgressSnapshot {
     pub files: u64,
     pub dirs: u64,
     pub bytes: u64,
+    pub disk_bytes: u64,
     pub current_path: String,
     pub phase: String,
 }
@@ -151,6 +157,7 @@ impl FileCategory {
 #[derive(Debug, Clone, Default)]
 pub struct CategoryStats {
     pub bytes: u64,
+    pub disk_bytes: u64,
     pub count: u64,
 }
 
@@ -159,6 +166,7 @@ pub struct FileEntryInfo {
     pub name: String,
     pub path: PathBuf,
     pub size: u64,
+    pub disk_size: u64,
     pub extension: String,
     pub category: FileCategory,
 }
@@ -175,6 +183,7 @@ pub struct AppFolder {
     pub label: String,
     pub path: PathBuf,
     pub bytes: u64,
+    pub disk_bytes: u64,
     pub file_count: u64,
 }
 
@@ -185,6 +194,7 @@ pub struct AppEntry {
     pub publisher: String,
     pub version: String,
     pub total_bytes: u64,
+    pub total_disk_bytes: u64,
     pub folders: Vec<AppFolder>,
     pub icon: Option<IconRgba>,
     pub from_registry: bool,
@@ -193,6 +203,7 @@ pub struct AppEntry {
 #[derive(Debug, Clone)]
 pub struct FolderStats {
     pub bytes: u64,
+    pub disk_bytes: u64,
     pub file_count: u64,
 }
 
@@ -201,6 +212,23 @@ pub struct UserFolderShortcut {
     pub label: String,
     pub path: PathBuf,
     pub bytes: u64,
+    pub disk_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheCategory {
+    Browser,
+    PackageManager,
+    Temporary,
+}
+
+#[derive(Debug, Clone)]
+pub struct CacheEntry {
+    pub name: String,
+    pub category: CacheCategory,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub disk_bytes: u64,
     pub file_count: u64,
 }
 
@@ -223,6 +251,7 @@ pub struct SimilarGroup {
 pub struct RawScanData {
     pub root: PathBuf,
     pub total_bytes: u64,
+    pub total_disk_bytes: u64,
     pub total_files: u64,
     pub total_dirs: u64,
     pub skipped_dirs: u64,
@@ -238,11 +267,13 @@ pub struct RawScanData {
 pub struct ScanResult {
     pub root: PathBuf,
     pub total_bytes: u64,
+    pub total_disk_bytes: u64,
     pub total_files: u64,
     pub total_dirs: u64,
     pub skipped_dirs: u64,
     pub duration_secs: f64,
     pub apps: Vec<AppEntry>,
+    pub caches: Vec<CacheEntry>,
     pub folder_stats: HashMap<PathBuf, FolderStats>,
     pub user_shortcuts: Vec<UserFolderShortcut>,
     pub categories: Vec<(FileCategory, CategoryStats)>,
@@ -302,6 +333,9 @@ mod tests {
         assert_eq!(FileCategory::from_extension("PDF"), FileCategory::Pdf);
         assert_eq!(FileCategory::from_extension("docx"), FileCategory::Documents);
         assert_eq!(FileCategory::from_extension("mp4"), FileCategory::Videos);
-        assert_eq!(FileCategory::from_extension("zip"), FileCategory::InstallersAndArchives);
+        assert_eq!(
+            FileCategory::from_extension("zip"),
+            FileCategory::InstallersAndArchives
+        );
     }
 }
