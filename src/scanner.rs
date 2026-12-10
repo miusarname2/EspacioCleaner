@@ -4,20 +4,29 @@ use crate::model::{
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
+
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
 };
+#[cfg(windows)]
 use windows::core::PCWSTR;
 
+#[cfg(windows)]
 const DRIVE_FIXED: u32 = 3;
+#[cfg(windows)]
 const DRIVE_REMOVABLE: u32 = 2;
 
+#[cfg(windows)]
 const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+#[cfg(windows)]
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+#[cfg(windows)]
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
 const MIN_RECORDED_FOLDER_BYTES: u64 = 512 * 1024; // 512 KB
@@ -25,8 +34,20 @@ const MIN_HEAVY_FILE_BYTES: u64 = 10 * 1024 * 1024; // 10 MB
 const MIN_PDF_BYTES: u64 = 50 * 1024; // 50 KB
 const MIN_DUP_CANDIDATE_BYTES: u64 = 512 * 1024; // 512 KB
 
-/// Lists connected local and removable Windows drives with space information.
+/// Lists connected local and removable storage volumes across Windows, macOS, and Linux.
 pub fn list_drives() -> Vec<DriveInfo> {
+    #[cfg(windows)]
+    {
+        list_drives_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        list_drives_unix()
+    }
+}
+
+#[cfg(windows)]
+fn list_drives_windows() -> Vec<DriveInfo> {
     let mut buf = vec![0u16; 512];
     let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
     if len == 0 {
@@ -97,6 +118,110 @@ pub fn list_drives() -> Vec<DriveInfo> {
     drives
 }
 
+#[cfg(not(windows))]
+fn list_drives_unix() -> Vec<DriveInfo> {
+    let mut drives = Vec::new();
+    let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() else {
+        return vec![DriveInfo {
+            letter: "/".to_string(),
+            path: PathBuf::from("/"),
+            label: "Raíz del sistema".to_string(),
+            total_bytes: 0,
+            free_bytes: 0,
+        }];
+    };
+
+    #[cfg(target_os = "macos")]
+    let mut data_volume_stats: Option<(u64, u64)> = None;
+    #[cfg(target_os = "macos")]
+    {
+        for disk in &disks {
+            if disk.mount_point() == Path::new("/System/Volumes/Data") {
+                data_volume_stats = Some((disk.total_space(), disk.available_space()));
+                break;
+            }
+        }
+    }
+
+    let mut seen_mounts = std::collections::HashSet::new();
+    for disk in &disks {
+        let mount = disk.mount_point();
+        let mount_str = mount.to_string_lossy();
+
+        // Filter out virtual, pseudo, snap, and internal macOS system sub-volumes
+        if mount_str.starts_with("/proc")
+            || mount_str.starts_with("/sys")
+            || mount_str.starts_with("/dev")
+            || mount_str.starts_with("/run")
+            || mount_str.starts_with("/snap")
+            || mount_str.starts_with("/boot")
+            || mount_str.starts_with("/System/Volumes")
+            || mount_str.starts_with("/private/var/vm")
+        {
+            continue;
+        }
+
+        let fs_name = disk.file_system().to_string_lossy().to_ascii_lowercase();
+        if matches!(
+            fs_name.as_str(),
+            "tmpfs" | "devtmpfs" | "squashfs" | "overlay" | "proc" | "sysfs" | "devfs" | "autofs"
+        ) {
+            continue;
+        }
+
+        if disk.total_space() == 0 || !seen_mounts.insert(mount.to_path_buf()) {
+            continue;
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        let (total_bytes, free_bytes) = (disk.total_space(), disk.available_space());
+        #[cfg(target_os = "macos")]
+        let (mut total_bytes, mut free_bytes) = (disk.total_space(), disk.available_space());
+        #[cfg(target_os = "macos")]
+        if mount == Path::new("/") {
+            if let Some((dt, df)) = data_volume_stats {
+                total_bytes = dt;
+                free_bytes = df;
+            }
+        }
+
+        let raw_name = disk.name().to_string_lossy().trim().to_string();
+        let label = if mount == Path::new("/") {
+            if raw_name.is_empty() {
+                "Volumen principal".to_string()
+            } else {
+                raw_name
+            }
+        } else {
+            mount
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or(raw_name)
+        };
+
+        drives.push(DriveInfo {
+            letter: mount_str.to_string(),
+            path: mount.to_path_buf(),
+            label,
+            total_bytes,
+            free_bytes,
+        });
+    }
+
+    if drives.is_empty() {
+        drives.push(DriveInfo {
+            letter: "/".to_string(),
+            path: PathBuf::from("/"),
+            label: "Raíz del sistema".to_string(),
+            total_bytes: 0,
+            free_bytes: 0,
+        });
+    }
+
+    drives
+}
+
 #[derive(Default)]
 struct LocalAcc {
     folder_stats: HashMap<PathBuf, FolderStats>,
@@ -121,27 +246,127 @@ impl LocalAcc {
     }
 }
 
+fn should_skip_virtual_dir(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let s = path.to_string_lossy();
+        return matches!(
+            s.as_ref(),
+            "/proc" | "/sys" | "/dev" | "/run" | "/lost+found"
+        ) || s.starts_with("/proc/")
+            || s.starts_with("/sys/")
+            || s.starts_with("/dev/");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let s = path.to_string_lossy();
+        // Skip APFS firmlink/virtual sub-volumes and /dev when scanning from /
+        return s == "/dev"
+            || s == "/net"
+            || s == "/System/Volumes"
+            || s.starts_with("/dev/");
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 fn is_system_excluded_for_dups(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    let lower = s.to_ascii_lowercase();
-    lower.contains("\\windows\\")
-        || lower.contains("\\$recycle.bin\\")
-        || lower.contains("\\system volume information\\")
-        || lower.contains("\\winsxs\\")
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+
+    #[cfg(windows)]
+    {
+        lower.contains("\\windows\\")
+            || lower.contains("\\$recycle.bin\\")
+            || lower.contains("\\system volume information\\")
+            || lower.contains("\\winsxs\\")
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        lower.starts_with("/system/")
+            || lower.contains("/.trash/")
+            || lower.starts_with("/private/var/vm/")
+            || lower.starts_with("/usr/")
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        lower.starts_with("/proc/")
+            || lower.starts_with("/sys/")
+            || lower.starts_with("/dev/")
+            || lower.starts_with("/usr/")
+            || lower.starts_with("/snap/")
+            || lower.contains("/.local/share/trash/")
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = lower;
+        false
+    }
 }
 
 fn is_important_app_parent(path: &Path) -> bool {
     if let Some(parent) = path.parent() {
         let p = parent.to_string_lossy().to_ascii_lowercase();
-        return p.ends_with("\\program files")
-            || p.ends_with("\\program files (x86)")
-            || p.ends_with("\\programdata")
-            || p.ends_with("\\appdata\\local")
-            || p.ends_with("\\appdata\\roaming")
-            || p.ends_with("\\appdata\\locallow")
-            || p.ends_with("\\users");
+        #[cfg(windows)]
+        {
+            return p.ends_with("\\program files")
+                || p.ends_with("\\program files (x86)")
+                || p.ends_with("\\programdata")
+                || p.ends_with("\\appdata\\local")
+                || p.ends_with("\\appdata\\roaming")
+                || p.ends_with("\\appdata\\locallow")
+                || p.ends_with("\\users");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return p.ends_with("/applications")
+                || p.ends_with("/library/application support")
+                || p.ends_with("/library/caches")
+                || p.ends_with("/library/containers")
+                || p == "/users";
+        }
+        #[cfg(target_os = "linux")]
+        {
+            return p == "/opt"
+                || p == "/usr/share"
+                || p.ends_with("/.local/share")
+                || p.ends_with("/.config")
+                || p.ends_with("/.cache")
+                || p.ends_with("/.var/app")
+                || p.ends_with("/snap")
+                || p == "/home";
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        {
+            let _ = p;
+            return false;
+        }
     }
     false
+}
+
+fn is_cloud_placeholder(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        let attrs = meta.file_attributes();
+        (attrs
+            & (FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+            != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 fn scan_dir_recursive(
@@ -150,7 +375,7 @@ fn scan_dir_recursive(
     control: &ScanControl,
     acc: &mut LocalAcc,
 ) -> (u64, u64, u64) {
-    if control.is_cancelled() {
+    if control.is_cancelled() || should_skip_virtual_dir(dir) {
         return (0, 0, 0);
     }
 
@@ -189,7 +414,7 @@ fn scan_dir_recursive(
             Err(_) => continue,
         };
 
-        // Never follow symlinks or Windows directory junctions (prevents loops and double-counting).
+        // Never follow symlinks or directory junctions (prevents loops and double-counting).
         if ft.is_symlink() {
             continue;
         }
@@ -197,14 +422,15 @@ fn scan_dir_recursive(
         let path = entry.path();
 
         if ft.is_dir() {
-            subdirs.push(path);
+            if !should_skip_virtual_dir(&path) {
+                subdirs.push(path);
+            }
         } else if ft.is_file() {
             let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(_) => continue,
             };
             let size = meta.len();
-            let attrs = meta.file_attributes();
 
             local_bytes += size;
             local_files += 1;
@@ -222,15 +448,11 @@ fn scan_dir_recursive(
             acc.categories[idx].bytes += size;
             acc.categories[idx].count += 1;
 
-            let is_cloud_placeholder = (attrs
-                & (FILE_ATTRIBUTE_OFFLINE
-                    | FILE_ATTRIBUTE_RECALL_ON_OPEN
-                    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
-                != 0;
+            let cloud_only = is_cloud_placeholder(&meta);
 
             let need_entry = size >= MIN_HEAVY_FILE_BYTES
                 || (cat == FileCategory::Pdf && size >= MIN_PDF_BYTES)
-                || (!skip_dup_subtree && !is_cloud_placeholder && size >= MIN_DUP_CANDIDATE_BYTES);
+                || (!skip_dup_subtree && !cloud_only && size >= MIN_DUP_CANDIDATE_BYTES);
 
             if need_entry {
                 let name = entry.file_name().to_string_lossy().to_string();
@@ -247,10 +469,7 @@ fn scan_dir_recursive(
                 if cat == FileCategory::Pdf && info.size >= MIN_PDF_BYTES {
                     acc.pdf_files.push(info.clone());
                 }
-                if !skip_dup_subtree
-                    && !is_cloud_placeholder
-                    && info.size >= MIN_DUP_CANDIDATE_BYTES
-                {
+                if !skip_dup_subtree && !cloud_only && info.size >= MIN_DUP_CANDIDATE_BYTES {
                     acc.dup_candidates.push(info);
                 }
             }

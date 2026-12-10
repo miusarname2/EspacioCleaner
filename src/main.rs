@@ -35,6 +35,34 @@ const FONT_BOLD: Font = Font {
 
 const FONT_MONO: Font = Font::MONOSPACE;
 
+#[cfg(windows)]
+const DEFAULT_ROOT_STR: &str = "C:\\";
+#[cfg(not(windows))]
+const DEFAULT_ROOT_STR: &str = "/";
+
+#[cfg(windows)]
+const PATH_PLACEHOLDER: &str = "Ej. C:\\";
+#[cfg(target_os = "macos")]
+const PATH_PLACEHOLDER: &str = "Ej. /Users/tu_usuario";
+#[cfg(target_os = "linux")]
+const PATH_PLACEHOLDER: &str = "Ej. /home/tu_usuario";
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+const PATH_PLACEHOLDER: &str = "Ej. /";
+
+#[cfg(windows)]
+const REVEAL_LABEL: &str = "Ver en Explorador";
+#[cfg(target_os = "macos")]
+const REVEAL_LABEL: &str = "Ver en Finder";
+#[cfg(not(any(windows, target_os = "macos")))]
+const REVEAL_LABEL: &str = "Ver en carpeta";
+
+#[cfg(windows)]
+const OPEN_DIR_LABEL: &str = "Abrir en Explorador";
+#[cfg(target_os = "macos")]
+const OPEN_DIR_LABEL: &str = "Abrir en Finder";
+#[cfg(not(any(windows, target_os = "macos")))]
+const OPEN_DIR_LABEL: &str = "Abrir carpeta";
+
 pub fn main() -> iced::Result {
     iced::application(State::boot, State::update, State::view)
         .title("EspacioCleaner — Analizador de Espacio en Disco")
@@ -145,7 +173,7 @@ impl State {
         let default_root = drives
             .first()
             .map(|d| d.path.clone())
-            .unwrap_or_else(|| PathBuf::from("C:\\"));
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT_STR));
         let root_input = default_root.to_string_lossy().to_string();
 
         (
@@ -642,7 +670,7 @@ impl State {
                         .size(12)
                         .font(FONT_SEMIBOLD)
                         .color(c.on_surface_variant),
-                    text_input("Ej. C:\\", &self.root_input)
+                    text_input(PATH_PLACEHOLDER, &self.root_input)
                         .on_input(Message::RootInputChanged)
                         .font(FONT_MONO)
                         .size(13)
@@ -1495,7 +1523,7 @@ impl State {
             button(
                 row![
                     svg_icon(IconKind::FolderOpen, 15.0, c.on_surface),
-                    text("Abrir en Explorador").size(12).font(FONT_SEMIBOLD),
+                    text(OPEN_DIR_LABEL).size(12).font(FONT_SEMIBOLD),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -1648,7 +1676,7 @@ impl State {
                             button(
                                 row![
                                     svg_icon(IconKind::FolderOpen, 14.0, c.primary),
-                                    text("Ver en Explorador").size(12).font(FONT_SEMIBOLD),
+                                    text(REVEAL_LABEL).size(12).font(FONT_SEMIBOLD),
                                 ]
                                 .spacing(5)
                                 .align_y(Alignment::Center),
@@ -1882,7 +1910,7 @@ impl State {
                         button(
                             row![
                                 svg_icon(IconKind::FolderOpen, 14.0, c.primary),
-                                text("Ver en Explorador").size(12).font(FONT_SEMIBOLD),
+                                text(REVEAL_LABEL).size(12).font(FONT_SEMIBOLD),
                             ]
                             .spacing(6)
                             .align_y(Alignment::Center),
@@ -2011,7 +2039,7 @@ impl State {
                         button(
                             row![
                                 svg_icon(IconKind::FolderOpen, 14.0, c.primary),
-                                text("Ver en Explorador").size(12).font(FONT_SEMIBOLD),
+                                text(REVEAL_LABEL).size(12).font(FONT_SEMIBOLD),
                             ]
                             .spacing(5)
                             .align_y(Alignment::Center),
@@ -2126,7 +2154,7 @@ impl State {
                         button(
                             row![
                                 svg_icon(IconKind::FolderOpen, 14.0, c.primary),
-                                text("Ver en Explorador").size(12).font(FONT_SEMIBOLD),
+                                text(REVEAL_LABEL).size(12).font(FONT_SEMIBOLD),
                             ]
                             .spacing(5)
                             .align_y(Alignment::Center),
@@ -2298,7 +2326,7 @@ impl State {
                         button(
                             row![
                                 svg_icon(IconKind::FolderOpen, 14.0, c.primary),
-                                text("Ver en Explorador").size(12).font(FONT_SEMIBOLD),
+                                text(REVEAL_LABEL).size(12).font(FONT_SEMIBOLD),
                             ]
                             .spacing(5)
                             .align_y(Alignment::Center),

@@ -1,17 +1,30 @@
 use crate::model::IconRgba;
+use std::path::Path;
+
+#[cfg(windows)]
 use std::fs;
+#[cfg(windows)]
 use std::mem::size_of;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::PathBuf;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
     GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC,
 };
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-use windows::Win32::UI::Shell::{ExtractIconExW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
+#[cfg(windows)]
+use windows::Win32::UI::Shell::{
+    ExtractIconExW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW,
+};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+#[cfg(windows)]
 use windows::core::PCWSTR;
 
 /// Parses a Windows Registry DisplayIcon string like `"C:\Program Files\App\app.exe",0`
+#[cfg(windows)]
 pub fn parse_display_icon(raw: &str) -> Option<(PathBuf, i32)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -50,6 +63,7 @@ pub fn parse_display_icon(raw: &str) -> Option<(PathBuf, i32)> {
     }
 }
 
+#[cfg(windows)]
 pub fn expand_env_vars(s: &str) -> String {
     let mut out = s.to_string();
     for (var, val) in std::env::vars() {
@@ -63,6 +77,7 @@ pub fn expand_env_vars(s: &str) -> String {
 }
 
 /// Finds the most representative executable in a folder (up to depth 2) to extract an app logo.
+#[cfg(windows)]
 pub fn find_best_exe_in_dir(dir: &Path, app_name: &str) -> Option<PathBuf> {
     let mut candidates: Vec<(i32, PathBuf)> = Vec::new();
     collect_exes(dir, 0, 2, &mut candidates, app_name);
@@ -70,6 +85,7 @@ pub fn find_best_exe_in_dir(dir: &Path, app_name: &str) -> Option<PathBuf> {
     candidates.into_iter().next().map(|(_, p)| p)
 }
 
+#[cfg(windows)]
 fn collect_exes(
     dir: &Path,
     depth: usize,
@@ -145,6 +161,7 @@ fn collect_exes(
 }
 
 /// Extracts an icon from a `.exe`, `.dll`, or `.ico` path into an RGBA image buffer.
+#[cfg(windows)]
 pub fn extract_icon_rgba(path: &Path, icon_index: i32) -> Option<IconRgba> {
     let mut wide: Vec<u16> = path
         .as_os_str()
@@ -187,6 +204,7 @@ pub fn extract_icon_rgba(path: &Path, icon_index: i32) -> Option<IconRgba> {
     }
 }
 
+#[cfg(windows)]
 unsafe fn hicon_to_rgba(hicon: HICON) -> Option<IconRgba> {
     let mut icon_info = ICONINFO::default();
     if unsafe { GetIconInfo(hicon, &mut icon_info) }.is_err() {
@@ -216,6 +234,7 @@ unsafe fn hicon_to_rgba(hicon: HICON) -> Option<IconRgba> {
     result
 }
 
+#[cfg(windows)]
 unsafe fn read_color_bitmap(hbm_color: HBITMAP, hbm_mask: HBITMAP) -> Option<IconRgba> {
     let mut bmp = BITMAP::default();
     let got = unsafe {
@@ -296,7 +315,6 @@ unsafe fn read_color_bitmap(hbm_color: HBITMAP, hbm_mask: HBITMAP) -> Option<Ico
         let a = if has_alpha {
             bgra[i * 4 + 3]
         } else if !mask_bgra.is_empty() {
-            // White in mask (255) = transparent, black (0) = opaque
             if mask_bgra[i * 4] > 128 { 0 } else { 255 }
         } else {
             255
@@ -311,5 +329,124 @@ unsafe fn read_color_bitmap(hbm_color: HBITMAP, hbm_mask: HBITMAP) -> Option<Ico
         width,
         height,
         pixels: rgba,
+    })
+}
+
+/// Extracts an RGBA icon from a macOS `.icns` file inside an `.app` bundle.
+#[cfg(target_os = "macos")]
+pub fn extract_icns_rgba(icns_path: &Path) -> Option<IconRgba> {
+    let file = std::io::BufReader::new(std::fs::File::open(icns_path).ok()?);
+    let family = icns::IconFamily::read(file).ok()?;
+    let available = family.available_icons();
+    if available.is_empty() {
+        return None;
+    }
+
+    // Prefer a crisp 64x64 or 128x128 or 48x48 or 32x32 icon
+    let mut decoded: Vec<(u32, icns::Image)> = Vec::new();
+    for icon_type in available {
+        if let Ok(img) = family.get_icon_with_type(icon_type) {
+            let w = img.width();
+            if (32..=256).contains(&w) {
+                decoded.push((w, img));
+            } else if decoded.is_empty() {
+                decoded.push((w, img));
+            }
+        }
+    }
+
+    decoded.sort_by_key(|(w, _)| {
+        if *w == 64 {
+            0
+        } else if *w == 128 {
+            1
+        } else if *w == 48 {
+            2
+        } else if *w == 32 {
+            3
+        } else {
+            10 + *w
+        }
+    });
+
+    let (_, best) = decoded.into_iter().next()?;
+    let rgba = best.convert_to(icns::PixelFormat::RGBA);
+    Some(IconRgba {
+        width: rgba.width(),
+        height: rgba.height(),
+        pixels: rgba.into_data().into_vec(),
+    })
+}
+
+/// Resolves and decodes a Linux `.desktop` `Icon=` entry (path or XDG icon name) to RGBA.
+#[cfg(target_os = "linux")]
+pub fn extract_linux_icon_rgba(icon_spec: &str) -> Option<IconRgba> {
+    let spec = icon_spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+
+    let direct = Path::new(spec);
+    if direct.is_absolute() && direct.is_file() {
+        return decode_raster_icon(direct);
+    }
+
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut search_roots = vec![
+        "/usr/share/icons/hicolor".to_string(),
+        "/usr/share/pixmaps".to_string(),
+        "/var/lib/flatpak/exports/share/icons/hicolor".to_string(),
+    ];
+    if !home.is_empty() {
+        search_roots.insert(0, format!("{}/.local/share/icons/hicolor", home));
+        search_roots.insert(1, format!("{}/.local/share/pixmaps", home));
+    }
+
+    let sizes = ["64x64", "48x48", "128x128", "32x32", "256x256"];
+    let exts = ["png", "ico", "bmp", "jpg"];
+
+    for root in &search_roots {
+        let root_path = Path::new(root);
+        if !root_path.exists() {
+            continue;
+        }
+        if root.ends_with("pixmaps") {
+            for ext in &exts {
+                let candidate = root_path.join(format!("{}.{}", spec, ext));
+                if candidate.is_file() {
+                    if let Some(rgba) = decode_raster_icon(&candidate) {
+                        return Some(rgba);
+                    }
+                }
+            }
+        } else {
+            for sz in &sizes {
+                for ext in &exts {
+                    let candidate = root_path.join(sz).join("apps").join(format!("{}.{}", spec, ext));
+                    if candidate.is_file() {
+                        if let Some(rgba) = decode_raster_icon(&candidate) {
+                            return Some(rgba);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn decode_raster_icon(path: &Path) -> Option<IconRgba> {
+    let img = image::open(path).ok()?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(IconRgba {
+        width,
+        height,
+        pixels: rgba.into_raw(),
     })
 }

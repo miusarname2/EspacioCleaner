@@ -7,9 +7,11 @@ edition = "2024"
 iced = { version = "0.14", features = ["image", "tokio", "svg"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 rayon = "1.12"
-winreg = "0.56"
 blake3 = "1.8"
 rfd = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -17,3 +19,13 @@ windows = { version = "0.101", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(not(windows))'.dependencies]
+sysinfo = { version = "0.40", default-features = false, features = ["disk"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1.10"
+icns = "0.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "ico", "bmp", "jpeg"] }
