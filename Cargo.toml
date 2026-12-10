@@ -1,0 +1,19 @@
+[package]
+name = "EspacioCleaner"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+iced = { version = "0.14", features = ["image", "tokio", "svg"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+rayon = "1.12"
+winreg = "0.56"
+blake3 = "1.8"
+rfd = "0.18"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
